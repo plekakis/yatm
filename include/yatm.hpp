@@ -52,10 +52,10 @@
 	#define YATM_PLATFORM_WINDOWS 1
 #elif defined(__APPLE__)
 	#define YATM_PLATFORM_APPLE 1
-#elif defined(__unix__)
-	#define YATM_PLATFORM_UNIX 1
 #elif defined(__linux__)
 	#define YATM_PLATFORM_LINUX 1
+#elif defined(__unix__)
+	#define YATM_PLATFORM_UNIX 1
 #else
 	#error Unsupported platform
 #endif
@@ -130,13 +130,12 @@
 	#endif // YATM_FUTEX_ATOMICS && YATM_COMPILER_MSVC
 #elif YATM_NIX || YATM_APPLE
 	#include <sys/types.h>
-	#include <sys/sysctl.h>
+	#include <sys/syscall.h>
 	#include <unistd.h>
 	#define YATM_GCC_ATOMICS 1
 
-	#if YATM_PLATFORM_LINUX && YATM_FUTEX_ATOMICS
+	#if YATM_NIX && YATM_FUTEX_ATOMICS
 	#include <linux/futex.h>
-	#include <sys/syscall.h>
 	#endif // YATM_PLATFORM_LINUX && YATM_FUTEX_ATOMICS
 
 #endif // YATM_WIN64
@@ -233,30 +232,22 @@ namespace yatm
 				}
 			}
 #elif YATM_APPLE
-			// https://developer.apple.com/library/archive/qa/qa1361/_index.html
-			int                 junk;
-			int                 mib[4];
-			struct kinfo_proc   info;
-			size_t              size;
+			FILE* f = fopen("/proc/self/status", "r");
 
-			// Initialize the flags so that, if sysctl fails for some bizarre
-			// reason, we get a predictable result.
-			info.kp_proc.p_flag = 0;
+            if (!f)
+                return false;
 
-			// Initialize mib, which tells sysctl the info we want, in this case
-			// we're looking for information about a specific process ID.
-			mib[0] = CTL_KERN;
-			mib[1] = KERN_PROC;
-			mib[2] = KERN_PROC_PID;
-			mib[3] = getpid();
-
-			// Call sysctl.
-			size = sizeof(info);
-			junk = sysctl(mib, sizeof(mib) / sizeof(*mib), &info, &size, NULL, 0);
-			assert(junk == 0);
-
-			// We're being debugged if the P_TRACED flag is set.
-			debuggerPresent = (info.kp_proc.p_flag & P_TRACED) != 0;
+            char line[256];
+            while (fgets(line, sizeof(line), f))
+            {
+                if (strncmp(line, "TracerPid:", 10) == 0)
+                {
+                    int const tracerPid = atoi(line + 10);
+                    debuggerPresent = tracerPid != 0;
+                }
+            }
+            fclose(f);
+		    return debuggerPresent;
 #endif // YATM_WIN64
 			// Simply return false if there's no debugger attached.
 			if (!debuggerPresent)
@@ -872,10 +863,14 @@ namespace yatm
 			#if YATM_WIN64
 			return GetCurrentThreadId();
 			#elif YATM_USE_PTHREADS
+			#if YATM_APPLE
 			pthread_id_np_t tid;
 			pthread_t const self = pthread_self();
 			pthread_getunique_np(&self, &tid);
 			return tid;
+			#elif YATM_NIX
+			return (uint32_t)syscall(SYS_gettid);
+			#endif // YATM_APPLE
 			#endif // YATM_WIN64
 		}
 
@@ -886,7 +881,7 @@ namespace yatm
 
 			#if YATM_WIN64
 			WaitOnAddress(_value, &current, sizeof(current), INFINITE);
-			#elif YATM_PLATFORM_LINUX
+			#elif YATM_NIX
 			syscall(SYS_futex,
 					  _value,
 					  FUTEX_WAIT,
@@ -1308,8 +1303,6 @@ namespace yatm
 			{
 				CloseHandle(m_handle);
 			}
-#elif YATM_USE_PTHREADS
-			pthread_exit(nullptr);
 #endif // YATM_WIN64
 		}
 
@@ -1366,10 +1359,11 @@ namespace yatm
 
 			// Cannot currently name threads on Apple OS; needs to be called from the thread function itself.
 			#if !YATM_APPLE
-			pthread_setname_np(m_thread.thread, m_name.c_str());
-			#endif // !YATM_APPLE
-
+			pthread_setname_np(m_thread, m_name.c_str());
+			m_threadId = (uint32_t)m_thread;
+			#else
 			m_threadId = (uint32_t)m_thread.thread;
+			#endif // !YATM_APPLE
 
 			pthread_attr_destroy(&attr);
 #endif // YATM_WIN64
@@ -1436,7 +1430,7 @@ namespace yatm
 		DWORD		m_threadId;
 #elif YATM_USE_PTHREADS
 		pthread_t   m_thread;
-		uin64_t     m_threadId;
+		uint64_t    m_threadId;
 #endif // YATM_WIN64
 
 		uint32_t		m_stackSizeInBytes;
