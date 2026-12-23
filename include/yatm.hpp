@@ -700,7 +700,7 @@ namespace yatm
 			bool v = false;
 #if YATM_USE_RW_LOCKS
 	#if YATM_WIN64
-			TryAcquireSRWLockShared(&m_lock);
+			v = TryAcquireSRWLockShared(&m_lock);
 	#endif // YATM_WIN64
 #else
 			v = try_lock();
@@ -872,6 +872,33 @@ namespace yatm
 			return (uint32_t)syscall(SYS_gettid);
 			#endif // YATM_APPLE
 			#endif // YATM_WIN64
+		}
+
+		// -----------------------------------------------------------------------------------------------
+		inline std::string get_current_thread_name()
+		{
+#if YATM_WIN64
+			using GetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+			static GetThreadDescriptionFn s_getThreadDescription = reinterpret_cast<GetThreadDescriptionFn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
+			if (s_getThreadDescription != nullptr)
+			{
+				PWSTR description = nullptr;
+				if (SUCCEEDED(s_getThreadDescription(GetCurrentThread(), &description)) && (description != nullptr))
+				{
+					char buffer[256] = {};
+					int const length = WideCharToMultiByte(CP_UTF8, 0, description, -1, buffer, sizeof(buffer), nullptr, nullptr);
+					LocalFree(description);
+					if (length > 0)
+						return std::string(buffer, static_cast<size_t>(length - 1));
+				}
+			}
+#elif YATM_USE_PTHREADS
+			char buffer[64] = {};
+			if ((pthread_getname_np(pthread_self(), buffer, sizeof(buffer)) == 0) && (buffer[0] != '\0'))
+				return std::string(buffer);
+#endif // YATM_WIN64
+
+			return std::string("Thread ") + std::to_string(get_current_thread_id());
 		}
 
 		// -----------------------------------------------------------------------------------------------
@@ -2427,6 +2454,14 @@ namespace yatm
 					process_single_job();
 				}
 			});
+		}
+
+		// -----------------------------------------------------------------------------------------------
+		// Get the current thread name.
+		// -----------------------------------------------------------------------------------------------
+		std::string get_current_thread_name() const
+		{
+			return helpers::get_current_thread_name();
 		}
 
 		// -----------------------------------------------------------------------------------------------
