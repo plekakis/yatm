@@ -26,6 +26,7 @@
 
 #include <vector>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cassert>
 #include <functional>
@@ -1839,6 +1840,8 @@ namespace yatm
 				// Recurring jobs do not leave the queue until the worker function says so.
 				bool const is_recurring = (_job->m_flags & job::JF_Recurring) != 0;
 				
+				counter* const job_counter = _job->m_counter;
+
 				// process job
 				if (_job->m_function != nullptr)
 				{
@@ -1848,14 +1851,16 @@ namespace yatm
 				// Job has finished.
 				if (is_job_finished || !is_recurring)
 				{
-					// decrement the counter
-					if (_job->m_counter != nullptr)
-					{
-						_job->m_counter->decrement();
-					}
-
-					// Finish job, notifying parents recursively.
+					// Finish job, notifying parents recursively, before signalling completion counters. A waiter that
+					// wakes from the counter may immediately release externally allocated job storage (for example
+					// yatm::scheduler::parallel_for's job array), so this job must no longer be touched afterwards.
 					finish_job(_job, _queue);
+
+					// decrement the counter
+					if (job_counter != nullptr)
+					{
+						job_counter->decrement();
+					}
 				}
 				// Job has not finished yet, but we need to re-add it to the queue as it needs to be reprocessed.
 				else if (is_recurring)
@@ -2040,8 +2045,6 @@ namespace yatm
 #if YATM_HEARTBEAT
 				thrd->heartbeat();
 #endif // YATM_HEARTBEAT
-
-				yield();
 			}
 
 			YATM_MALLOC_DEINIT;
@@ -2320,35 +2323,35 @@ namespace yatm
 			{
 				_function(&(*(_begin)));
 			}
-			// Otherwise split into chunks and spawn M amount of jobs. Pick a block size large enough to schedule the jobs efficiently across the threads and reduce any CPU bubbles.
+			// Otherwise spawn up to M jobs and let them dynamically claim iterations from a shared index. This keeps
+			// workers busy and balances uneven per-item work without creating a job per static chunk.
 			else
 			{
-				size_t const max_jobs_actual = std::min(max_jobs, get_max_threads());
-				
+				size_t const max_jobs_actual = std::max<size_t>(1u, std::min<size_t>(max_jobs, get_max_threads()));
+
 				size_t const m = std::min(static_cast<size_t>(n), max_jobs_actual);
-				size_t const block_size = std::max(static_cast<size_t>(16u), (n + m - 1) / m);
 
 				job* jobs = new job[m];
 				m_pendingExternalJobFree.push(jobs);
 
 				uint64_t used_queue_mask = 0;
+				std::atomic<size_t> next_index{0};
 
 				counter jobs_done;
 				{
 					for (auto i=0; i<m; ++i)
 					{
-						size_t const start = i * block_size;
-						size_t const end = std::min(start + block_size, static_cast<size_t>(n));
-						if (start >= static_cast<size_t>(n))
-							continue;
-
 						auto job = &jobs[i];
 
-						create_job_manual(job, _debugName, [&, start, end](void* const data)
+						create_job_manual(job, _debugName, [&](void* const data)
 						{
-							for (auto job_index=start; job_index != end; ++job_index)
+							while (true)
 							{
-								_function(&(*(_begin + job_index)));
+								size_t const job_index = next_index.fetch_add(1, std::memory_order_relaxed);
+								if (job_index >= static_cast<size_t>(n))
+									break;
+
+								_function(&(*(_begin + static_cast<ptrdiff_t>(job_index))));
 							}
 							return true;
 						}, nullptr, &jobs_done, _workerMask, job::JF_ExternalAlloc);
